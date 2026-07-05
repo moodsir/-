@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>网页截图捕获</title>
+  <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #fff;
+      overflow: hidden;
+    }
+    #loading {
+      position: fixed;
+      top: 0; left: 0; right: 0; bottom: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #fff;
+      z-index: 9999;
+      font-size: 14px;
+      color: #666;
+    }
+    #target-frame {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      border: none;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .error-msg {
+      color: #e74c3c;
+      font-size: 14px;
+      padding: 20px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading">正在加载网页内容...</div>
+  <iframe id="target-frame" sandbox="allow-scripts allow-same-origin"></iframe>
+
+  <script>
+    (function() {
+      const params = new URLSearchParams(window.location.search);
+      const targetUrl = params.get('url');
+
+      if (!targetUrl) {
+        showError('缺少 url 参数');
+        return;
+      }
+
+      const frame = document.getElementById('target-frame');
+      const loading = document.getElementById('loading');
+      let loadTimeout = null;
+
+      // 设置 iframe 加载目标页面
+      frame.src = targetUrl;
+
+      // iframe 加载完成后，使用 html2canvas 截取内容
+      frame.onload = function() {
+        loading.textContent = '正在渲染网页完整内容...';
+
+        // 等待 iframe 内容完全渲染
+        setTimeout(function() {
+          captureFrame();
+        }, 1500);
+      };
+
+      frame.onerror = function() {
+        sendToMiniprogram({ type: 'error', message: '网页加载失败' });
+      };
+
+      function captureFrame() {
+        try {
+          const iframeDoc = frame.contentDocument || frame.contentWindow.document;
+          if (!iframeDoc || !iframeDoc.body) {
+            showError('无法访问网页内容');
+            sendToMiniprogram({ type: 'error', message: '无法访问网页内容' });
+            return;
+          }
+
+          // 获取 iframe 内容的实际高度
+          const body = iframeDoc.body;
+          const html = iframeDoc.documentElement;
+          const height = Math.max(
+            body.scrollHeight, body.offsetHeight,
+            html.clientHeight, html.scrollHeight, html.offsetHeight
+          );
+
+          // 设置 iframe 可见以进行截图
+          frame.style.opacity = '1';
+          frame.style.height = height + 'px';
+          frame.style.pointerEvents = 'auto';
+
+          loading.textContent = '正在截取完整页面...';
+
+          // 使用 html2canvas 截取 iframe 内容
+          html2canvas(iframeDoc.body, {
+            width: html.clientWidth || body.clientWidth || window.innerWidth,
+            height: height,
+            useCORS: true,
+            allowTaint: true,
+            backgroundColor: '#ffffff',
+            scale: 2, // 2倍清晰度
+            logging: false,
+            imageTimeout: 10000,
+            removeContainer: true
+          }).then(function(canvas) {
+            onCaptureComplete(canvas, height);
+          }).catch(function(err) {
+            console.error('html2canvas error:', err);
+            // 降级方案：直接截取 iframe
+            fallbackCapture(height);
+          });
+        } catch (err) {
+          console.error('captureFrame error:', err);
+          showError('截图失败: ' + err.message);
+          sendToMiniprogram({ type: 'error', message: '截图失败' });
+        }
+      }
+
+      /**
+       * 截图完成后的处理
+       * 将大图分片通过 postMessage 发送给小程序
+       */
+      function onCaptureComplete(canvas, totalHeight) {
+        loading.textContent = '正在处理图片...';
+
+        const fullDataURL = canvas.toDataURL('image/png');
+        const CHUNK_SIZE = 512 * 1024; // 每片 512KB
+        const chunks = splitBase64(fullDataURL, CHUNK_SIZE);
+        const total = chunks.length;
+
+        // 发送分片数据
+        for (let i = 0; i < total; i++) {
+          sendToMiniprogram({
+            type: 'chunk',
+            index: i,
+            total: total,
+            data: chunks[i]
+          });
+        }
+
+        // 发送完成信号
+        sendToMiniprogram({
+          type: 'done',
+          total: total
+        });
+
+        loading.textContent = '截图完成';
+      }
+
+      /**
+       * 降级方案：直接对 iframe 元素截图
+       */
+      function fallbackCapture(totalHeight) {
+        try {
+          const iframeDoc = frame.contentDocument || frame.contentWindow.document;
+          const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(
+            '<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body>' +
+            iframeDoc.body.innerHTML +
+            '</body></html>'
+          );
+
+          // 简单返回错误，让小程序端重试
+          sendToMiniprogram({ type: 'error', message: '截图降级失败' });
+        } catch(e) {
+          sendToMiniprogram({ type: 'error', message: '截图失败' });
+        }
+      }
+
+      /**
+       * 将 Base64 字符串分片
+       */
+      function splitBase64(base64, chunkSize) {
+        const chunks = [];
+        // 去掉 data:image/png;base64, 前缀
+        const rawData = base64.replace(/^data:image\/png;base64,/, '');
+        for (let i = 0; i < rawData.length; i += chunkSize) {
+          chunks.push(rawData.substring(i, i + chunkSize));
+        }
+        return chunks;
+      }
+
+      /**
+       * 向小程序发送消息
+       */
+      function sendToMiniprogram(data) {
+        if (typeof wx !== 'undefined' && wx.postMessage) {
+          wx.postMessage(data);
+        } else {
+          // web-view 环境下使用 window.postMessage
+          window.parent.postMessage(data, '*');
+        }
+      }
+
+      function showError(msg) {
+        loading.innerHTML = '<div class="error-msg">' + msg + '</div>';
+      }
+
+      // 超时保护
+      loadTimeout = setTimeout(function() {
+        if (loading.textContent.indexOf('完成') === -1) {
+          sendToMiniprogram({ type: 'error', message: '网页加载超时' });
+        }
+      }, 12000);
+    })();
+  </script>
+</body>
+</html>
